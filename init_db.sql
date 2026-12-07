@@ -11,6 +11,7 @@ CREATE TABLE users (
     full_name TEXT NOT NULL,
     role user_role NOT NULL,
     is_blocked BOOLEAN DEFAULT FALSE,
+    is_email_verified BOOLEAN DEFAULT FALSE,
     last_login_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
@@ -32,6 +33,15 @@ CREATE TABLE students (
     parent_phone TEXT,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+-- Временные слоты репетитора
+CREATE TABLE temporary_slots (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tutor_id UUID NOT NULL REFERENCES tutors(id) ON DELETE CASCADE,
+    start_at TIMESTAMPTZ NOT NULL,
+    end_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_temporary_slots_tutor_id ON temporary_slots (tutor_id);
 -- Предметы
 CREATE TABLE subjects (
     id SERIAL PRIMARY KEY,

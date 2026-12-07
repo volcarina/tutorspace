@@ -21,6 +21,7 @@ from security import (
     create_token_pair,
     decode_token,
 )
+from email_verification import EmailVerificationService
 
 
 # ==========================================
@@ -82,6 +83,7 @@ class UserDB(Base):
     full_name = Column(String, nullable=False)
     role = Column(user_role_enum, nullable=False)
     is_blocked = Column(Boolean, default=False)
+    is_email_verified = Column(Boolean, default=False)
     last_login_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True))
     updated_at = Column(DateTime(timezone=True))
@@ -156,6 +158,19 @@ class RefreshRequest(BaseModel):
     refresh_token: str = Field(..., description="Действующий JWT refresh-токен")
 
 
+class VerifyEmailRequest(BaseModel):
+    email: EmailStr = Field(..., examples=["student@example.com"])
+    code: str = Field(..., min_length=6, max_length=6, examples=["123456"])
+
+
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr = Field(..., examples=["student@example.com"])
+
+
+class MessageResponse(BaseModel):
+    message: str
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
@@ -173,6 +188,7 @@ class CurrentUserResponse(BaseModel):
     full_name: str
     role: UserRole
     is_blocked: bool
+    is_email_verified: bool
     last_login_at: Optional[datetime]
 
     model_config = ConfigDict(from_attributes=True)
@@ -201,6 +217,7 @@ class UserProfileResponse(BaseModel):
     full_name: str
     role: UserRole
     is_blocked: bool
+    is_email_verified: bool
     last_login_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -266,7 +283,7 @@ class TemporarySlotResponse(BaseModel):
 tags_metadata = [
     {
         "name": "Auth",
-        "description": "Регистрация, вход в систему, обновление JWT-токенов и проверка текущей сессии.",
+        "description": "Регистрация, подтверждение email, вход в систему, обновление JWT-токенов и проверка текущей сессии.",
     },
     {
         "name": "Profile",
@@ -295,6 +312,7 @@ app = FastAPI(
 )
 
 bearer_scheme = HTTPBearer(auto_error=False)
+email_verification_service = EmailVerificationService(code_ttl_minutes=15)
 
 
 def get_db():
@@ -373,6 +391,7 @@ def _build_profile_response(user: UserDB, db: Session) -> UserProfileResponse:
         full_name=user.full_name,
         role=user.role,
         is_blocked=user.is_blocked,
+        is_email_verified=bool(user.is_email_verified),
         last_login_at=user.last_login_at,
         created_at=user.created_at,
         updated_at=user.updated_at,
@@ -391,7 +410,7 @@ def _build_profile_response(user: UserDB, db: Session) -> UserProfileResponse:
     status_code=201,
     tags=["Auth"],
     summary="Регистрация пользователя",
-    description="Создаёт нового пользователя (ученика или репетитора) и возвращает пару JWT-токенов.",
+    description="Создаёт нового пользователя (ученика или репетитора), отправляет код подтверждения на email и возвращает пару JWT-токенов.",
     responses={409: {"description": "Email уже зарегистрирован"}},
 )
 def register_user(
@@ -412,6 +431,7 @@ def register_user(
         full_name=data.full_name,
         role=user_role,
         is_blocked=False,
+        is_email_verified=False,
         last_login_at=now,
         created_at=now,
         updated_at=now,
@@ -447,7 +467,63 @@ def register_user(
         db.rollback()
         raise
 
+    email_verification_service.send_verification_code(new_user.email)
+
     return create_token_pair(str(new_user.id), new_user.role.value)
+
+
+@app.post(
+    "/api/v1/auth/verify-email",
+    response_model=MessageResponse,
+    tags=["Auth"],
+    summary="Подтверждение email по коду",
+    description="Проверяет 6-значный код из письма и активирует учётную запись пользователя.",
+    responses={
+        400: {"description": "Неверный или просроченный код"},
+        404: {"description": "Пользователь не найден"},
+    },
+)
+def verify_email(
+    data: VerifyEmailRequest,
+    db: Session = Depends(get_db),
+):
+    user = db.query(UserDB).filter(UserDB.email == data.email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.is_email_verified:
+        return MessageResponse(message="Email is already verified")
+
+    if not email_verification_service.verify_code(user.email, data.code):
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+
+    user.is_email_verified = True
+    user.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+    return MessageResponse(message="Email successfully verified")
+
+
+@app.post(
+    "/api/v1/auth/resend-verification",
+    response_model=MessageResponse,
+    tags=["Auth"],
+    summary="Повторная отправка кода подтверждения",
+    responses={404: {"description": "Пользователь не найден"}},
+)
+def resend_verification(
+    data: ResendVerificationRequest,
+    db: Session = Depends(get_db),
+):
+    user = db.query(UserDB).filter(UserDB.email == data.email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.is_email_verified:
+        return MessageResponse(message="Email is already verified")
+
+    email_verification_service.send_verification_code(user.email)
+    return MessageResponse(message="Verification code sent")
 
 
 @app.post(
@@ -455,10 +531,10 @@ def register_user(
     response_model=TokenResponse,
     tags=["Auth"],
     summary="Вход в систему",
-    description="Проверяет email и пароль, возвращает `access_token` и `refresh_token`.",
+    description="Проверяет email, пароль и статус подтверждения почты. Возвращает `access_token` и `refresh_token`.",
     responses={
         401: {"description": "Неверный email или пароль"},
-        403: {"description": "Пользователь заблокирован"},
+        403: {"description": "Пользователь заблокирован или email не подтверждён"},
     },
 )
 def login_user(
@@ -476,6 +552,12 @@ def login_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User is blocked",
+        )
+
+    if not user.is_email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email is not verified",
         )
 
     now = datetime.now(timezone.utc)
@@ -693,6 +775,7 @@ def create_student(
         full_name=student.full_name,
         role=UserRole.student,
         is_blocked=False,
+        is_email_verified=False,
         created_at=now,
         updated_at=now,
     )
